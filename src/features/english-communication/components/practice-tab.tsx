@@ -127,7 +127,7 @@ export function PracticeTab({
       }
       setSessionNotes(activeTimer.notes || "");
     }
-  }, [activeTimer?.id]);
+  }, [activeTimer?.id, activeTimer?.title, activeTimer?.subcategory, activeTimer?.notes]);
 
   const manualForm = useForm<ManualEnglishFormValues>({
     resolver: zodResolver(manualEnglishSchema),

@@ -111,7 +111,14 @@ export function TimeTrackerClient() {
   } = useTimeTracker();
 
   const [timerTitle, setTimerTitle] = useState("Focused study session");
-  const [timerCategory, setTimerCategory] = useState<TimeCategory>("DSA");
+  const [timerCategory, setTimerCategory] = useState<TimeCategory>(() => {
+    if (typeof window === "undefined") return "DSA";
+    try {
+      return localStorage.getItem("careeros.time-tracker.last-category") || "DSA";
+    } catch {
+      return "DSA";
+    }
+  });
   const [isAddingCategory, setIsAddingCategory] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
   const allCategories = useMemo(() => [...timeCategories, ...customCategories], [customCategories]);
@@ -136,7 +143,15 @@ export function TimeTrackerClient() {
       setTimerTitle(activeTimer.title);
       setTimerCategory(activeTimer.category);
     }
-  }, [activeTimer?.id]);
+  }, [activeTimer?.id, activeTimer?.title, activeTimer?.category]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("careeros.time-tracker.last-category", timerCategory);
+    } catch {
+      // non-critical
+    }
+  }, [timerCategory]);
 
   const visibleEntries = useMemo(() => {
     const scopedEntries = filterEntries(entries, selectedPeriod);
@@ -207,7 +222,6 @@ export function TimeTrackerClient() {
   function resetTimer() {
     void discardSharedTimer();
     setTimerTitle("Focused study session");
-    setTimerCategory("DSA");
   }
 
   function deleteEntry(id: string) {

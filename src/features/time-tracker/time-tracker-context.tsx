@@ -109,6 +109,20 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
     hydratedRef.current = hydrated;
   }, [hydrated]);
 
+  const metaSyncTimeoutRef = useRef<number | null>(null);
+  const metaSyncInFlightRef = useRef(0);
+  const pendingMetaPatchRef = useRef<
+    Partial<Pick<ActiveTimer, "title" | "category" | "notes" | "subcategory">>
+  >({});
+
+  const clearPendingMetaSync = useCallback(() => {
+    if (metaSyncTimeoutRef.current !== null) {
+      window.clearTimeout(metaSyncTimeoutRef.current);
+      metaSyncTimeoutRef.current = null;
+    }
+    pendingMetaPatchRef.current = {};
+  }, []);
+
   const applyLocalState = useCallback((next: TimeTrackerState) => {
     setEntries(next.entries);
     setActiveTimer(next.activeTimer);
@@ -165,6 +179,7 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
 
   // ─── Single Firestore subscription & initial localStorage hydration ───
   useEffect(() => {
+    clearPendingMetaSync();
     if (!user) {
       setEntries([]);
       setActiveTimer(null);
@@ -208,7 +223,26 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
           setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "pending");
           return;
         }
-        applyLocalState(remoteState);
+        const localActive = stateRef.current.activeTimer;
+        const hasPendingMeta =
+          metaSyncTimeoutRef.current !== null || metaSyncInFlightRef.current > 0;
+        const nextState =
+          hasPendingMeta &&
+          localActive &&
+          remoteState.activeTimer &&
+          remoteState.activeTimer.id === localActive.id
+            ? {
+                ...remoteState,
+                activeTimer: {
+                  ...remoteState.activeTimer,
+                  title: localActive.title,
+                  category: localActive.category,
+                  notes: localActive.notes,
+                  subcategory: localActive.subcategory,
+                },
+              }
+            : remoteState;
+        applyLocalState(nextState);
         setHydrated(true);
         if (!fromCache) {
           setSyncStatus("synced");
@@ -426,6 +460,7 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
   const pauseTimer = useCallback(async () => {
     const currentTimer = stateRef.current.activeTimer;
     if (!user || !currentTimer || currentTimer.status !== "running") return;
+    clearPendingMetaSync();
 
     const pauseMs = Date.now();
     const pauseIso = new Date(pauseMs).toISOString();
@@ -479,6 +514,7 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
   const resumeTimer = useCallback(async () => {
     const currentTimer = stateRef.current.activeTimer;
     if (!user || !currentTimer || currentTimer.status !== "paused") return;
+    clearPendingMetaSync();
 
     const resumeMs = Date.now();
     setNow(resumeMs);
@@ -523,6 +559,7 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
   const stopTimer = useCallback(async (): Promise<TimeEntry | null> => {
     const currentTimer = stateRef.current.activeTimer;
     if (!user || !currentTimer) return null;
+    clearPendingMetaSync();
 
     const endMs = Date.now();
     const endIso = new Date(endMs).toISOString();
@@ -598,6 +635,7 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
   const discardTimer = useCallback(async () => {
     const currentTimer = stateRef.current.activeTimer;
     if (!user || !currentTimer) return;
+    clearPendingMetaSync();
     const optimistic: TimeTrackerState = { ...stateRef.current, activeTimer: null };
     applyLocalState(optimistic);
     checkpointTimerToLocalStorage(user.uid, optimistic);
@@ -640,15 +678,91 @@ export function TimeTrackerProvider({ children }: { children: ReactNode }) {
     }
   }, [user, applyLocalState, refreshPendingCount]);
 
+  const flushActiveTimerMeta = useCallback(
+    async (
+      userId: string,
+      timerId: string,
+      patch: Partial<Pick<ActiveTimer, "title" | "category" | "notes" | "subcategory">>,
+    ) => {
+      const latestTimer = stateRef.current.activeTimer;
+      if (!latestTimer || latestTimer.id !== timerId) return;
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        enqueuePendingTimeTrackerOp(userId, {
+          type: "updateTimer",
+          timer: latestTimer,
+          expectedTimerId: timerId,
+          createdAt: Date.now(),
+        });
+        refreshPendingCount(userId);
+        setSyncStatus("offline");
+        return;
+      }
+
+      metaSyncInFlightRef.current += 1;
+      try {
+        await updateActiveTimerTx(userId, (remote) => {
+          if (!remote || remote.id !== timerId) return remote;
+          return { ...remote, ...patch };
+        });
+        setSyncStatus("synced");
+        setSyncMessage(null);
+      } catch (err) {
+        if (isNetworkFailure(err)) {
+          const currentLatest = stateRef.current.activeTimer;
+          if (currentLatest && currentLatest.id === timerId) {
+            enqueuePendingTimeTrackerOp(userId, {
+              type: "updateTimer",
+              timer: currentLatest,
+              expectedTimerId: timerId,
+              createdAt: Date.now(),
+            });
+            refreshPendingCount(userId);
+          }
+          setSyncStatus("offline");
+        } else {
+          setSyncStatus("error");
+          setSyncMessage(err instanceof Error ? err.message : "Failed to update active session.");
+        }
+      } finally {
+        metaSyncInFlightRef.current = Math.max(0, metaSyncInFlightRef.current - 1);
+      }
+    },
+    [refreshPendingCount],
+  );
+
   const updateActiveTimerMeta = useCallback(
     (patch: Partial<Pick<ActiveTimer, "title" | "category" | "notes" | "subcategory">>) => {
       if (!user || !stateRef.current.activeTimer) return;
+      const timerId = stateRef.current.activeTimer.id;
       const nextTimer: ActiveTimer = { ...stateRef.current.activeTimer, ...patch };
       const optimistic = { ...stateRef.current, activeTimer: nextTimer };
+      stateRef.current = optimistic;
       applyLocalState(optimistic);
       checkpointTimerToLocalStorage(user.uid, optimistic);
+
+      pendingMetaPatchRef.current = { ...pendingMetaPatchRef.current, ...patch };
+      if (metaSyncTimeoutRef.current !== null) {
+        window.clearTimeout(metaSyncTimeoutRef.current);
+        metaSyncTimeoutRef.current = null;
+      }
+
+      const isImmediate = "category" in patch || "subcategory" in patch;
+      if (isImmediate) {
+        const toFlush = pendingMetaPatchRef.current;
+        pendingMetaPatchRef.current = {};
+        void flushActiveTimerMeta(user.uid, timerId, toFlush);
+      } else {
+        const uid = user.uid;
+        metaSyncTimeoutRef.current = window.setTimeout(() => {
+          metaSyncTimeoutRef.current = null;
+          const toFlush = pendingMetaPatchRef.current;
+          pendingMetaPatchRef.current = {};
+          void flushActiveTimerMeta(uid, timerId, toFlush);
+        }, 400);
+      }
     },
-    [user, applyLocalState],
+    [user, applyLocalState, flushActiveTimerMeta],
   );
 
   const addManualEntry = useCallback(
