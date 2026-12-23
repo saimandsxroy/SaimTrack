@@ -44,8 +44,12 @@ export async function middleware(request: NextRequest) {
     });
 
     // Check authorization: Is the user in the approved whitelist?
-    const approvedEmailsStr = process.env.APPROVED_EMAILS || "";
-    const approvedEmails = approvedEmailsStr.split(",").map(e => e.trim().toLowerCase());
+    const approvedEmailsStr =
+      process.env.APPROVED_EMAILS || process.env.NEXT_PUBLIC_APPROVED_EMAILS || "";
+    const approvedEmails = approvedEmailsStr
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
     
     const userEmail = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
 
